@@ -48,6 +48,8 @@ export interface ILead extends Document {
   currentTools: string[];
   /** Timestamp sent by the browser at submit time (ISO). */
   clientSubmittedAt?: Date | null;
+  /** Set by the website so a retried form never creates a second lead. */
+  submissionId?: string;
   city?: string;
   message?: string;
   consent: boolean;
@@ -118,6 +120,7 @@ const leadSchema = new Schema<ILead>(
     projectTimeline: { type: String, trim: true, maxlength: 120 },
     currentTools: [{ type: String, trim: true, maxlength: 80 }],
     clientSubmittedAt: { type: Date, default: null },
+    submissionId: { type: String, trim: true, maxlength: 80 },
     city: { type: String, trim: true, maxlength: 120 },
     message: { type: String, trim: true, maxlength: 5000 },
     consent: { type: Boolean, default: false },
@@ -185,6 +188,10 @@ const leadSchema = new Schema<ILead>(
 leadSchema.index({ industry: 1, status: 1 });
 leadSchema.index({ 'utm.utmCampaign': 1, createdAt: -1 });
 leadSchema.index({ createdAt: -1 });
+leadSchema.index(
+  { submissionId: 1 },
+  { unique: true, partialFilterExpression: { submissionId: { $type: 'string' } } },
+);
 leadSchema.index({ status: 1, createdAt: -1 });
 leadSchema.index({ formId: 1, createdAt: -1 });
 

@@ -36,7 +36,8 @@ export class AppError extends Error {
     this.code = code;
     this.errors = errors;
     this.isOperational = isOperational;
-    Object.setPrototypeOf(this, AppError.prototype);
+    // new.target, not AppError: otherwise `instanceof NotFoundError` is always false.
+    Object.setPrototypeOf(this, new.target.prototype);
     Error.captureStackTrace(this, this.constructor);
   }
 }

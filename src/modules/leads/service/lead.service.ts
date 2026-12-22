@@ -1,6 +1,6 @@
 import type { HydratedDocument } from 'mongoose';
 import { loggers } from '@core/logger';
-import { Types } from 'mongoose';
+import mongoose, { Types } from 'mongoose';
 import {
   LeadActivityType,
   LeadPriority,
@@ -8,7 +8,7 @@ import {
   LeadStatus,
   LeadType,
 } from '@core/constants/leads';
-import { BadRequestError, NotFoundError } from '@core/errors';
+import { AppError, BadRequestError, NotFoundError } from '@core/errors';
 import {
   buildPaginationMeta,
   buildSearchFilter,
@@ -21,6 +21,7 @@ import { SuccessMessage } from '../model/success-message.model';
 import { ThankYouPage } from '../model/thank-you-page.model';
 import { dispatchLeadSubmittedEvents } from '../events';
 import { leadFormService } from './lead-form.service';
+import { isDuplicateKeyError, spoolLead } from './lead-spool';
 import {
   AddLeadNoteDto,
   ClientMeta,
@@ -265,14 +266,23 @@ export class LeadService {
     }
 
     let form: Awaited<ReturnType<typeof leadFormService.getEntityBySlugOrId>> | null = null;
-    try {
-      form = await leadFormService.getEntityBySlugOrId({
-        formSlug: dto.formSlug,
-        formId: dto.formId,
-      });
-    } catch (error) {
-      if (!(error instanceof NotFoundError)) throw error;
-      // Allow website captures even before CMS forms are seeded/published.
+    // With the database down, skip the lookup: queries would wait 10 seconds and then fail.
+    if (mongoose.connection.readyState === 1) {
+      try {
+        form = await leadFormService.getEntityBySlugOrId({
+          formSlug: dto.formSlug,
+          formId: dto.formId,
+        });
+      } catch (error) {
+        // Allow website captures even before CMS forms are seeded/published, and never lose a
+        // lead because its form settings could not be read.
+        if (!(error instanceof NotFoundError)) {
+          loggers.api.error('Lead form lookup failed; saving the lead without it', {
+            formSlug: dto.formSlug,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
     }
 
     if (form) {
@@ -334,73 +344,94 @@ export class LeadService {
       }
     }
 
-    // 1) Save to MongoDB. If this fails, we still notify (Sheets/email/Telegram) and the
-    //    visitor still sees success; the failure is logged for follow-up.
-    let lead: HydratedDocument<ILead> | null = null;
-    try {
-      lead = await Lead.create({
-        name: dto.name,
-        businessName: dto.businessName,
-        email: dto.email,
-        phone: dto.phone,
-        whatsapp: dto.whatsapp,
-        industry: dto.industry,
-        businessType: dto.businessType,
-        serviceInterested: dto.serviceInterested,
-        monthlyBudget: dto.monthlyBudget,
-        projectBudget: dto.projectBudget,
-        projectTimeline: dto.projectTimeline,
-        currentTools: dto.currentTools ?? [],
-        clientSubmittedAt: dto.clientSubmittedAt ? new Date(dto.clientSubmittedAt) : null,
-        city: dto.city,
-        message: dto.message,
-        consent: dto.consent ?? false,
-        customFields: dto.customFields ?? {},
-        leadType,
-        source: dto.source ?? LeadSource.WEBSITE,
-        status: LeadStatus.NEW,
-        campaignId: toObjectId(dto.campaignId) ?? null,
-        formId: form?._id ?? null,
-        offerId: toObjectId(dto.offerId) ?? null,
-        magnetId: toObjectId(dto.magnetId) ?? null,
-        popupId: toObjectId(dto.popupId) ?? null,
-        landingPage: dto.landingPage,
-        referrer: dto.referrer,
-        utm: dto.utm ?? {},
-        ip: client.ip,
-        userAgent: client.userAgent,
-        browser: client.browser,
-        device: client.device,
-        location: client.location ?? null,
-        eventsTriggered: [],
-        score: null,
-        scoreBreakdown: null,
-        priority: LeadPriority.MEDIUM,
-        activityLog: [
-          {
-            type: LeadActivityType.CREATED,
-            message: form
-              ? 'Lead created from website submission'
-              : 'Lead created from website submission (no published form matched)',
-            createdAt: new Date(),
-          },
-        ],
-      });
-    } catch (error) {
-      loggers.api.error('Lead save to MongoDB failed; continuing with notifications', {
-        error: error instanceof Error ? error.message : String(error),
-        email: dto.email,
-        phone: dto.phone,
-      });
-    }
+    // The website retries with the same submissionId when a reply never reached it.
+    const rawSubmissionId = dto.customFields?.submissionId;
+    const submissionId =
+      typeof rawSubmissionId === 'string' && /^[\w-]{8,80}$/.test(rawSubmissionId)
+        ? rawSubmissionId
+        : undefined;
 
-    const leadId = lead?.id ?? `unsaved-${new Types.ObjectId().toString()}`;
+    // 1) Save to MongoDB. If this fails, keep the lead in a file that is added later. If that
+    //    fails too, answer with an error: the visitor's browser then keeps its copy and retries.
+    let lead: HydratedDocument<ILead> | null = null;
+    const leadId = new Types.ObjectId();
+    const record = {
+      submissionId,
+      name: dto.name,
+      businessName: dto.businessName,
+      email: dto.email,
+      phone: dto.phone,
+      whatsapp: dto.whatsapp,
+      industry: dto.industry,
+      businessType: dto.businessType,
+      serviceInterested: dto.serviceInterested,
+      monthlyBudget: dto.monthlyBudget,
+      projectBudget: dto.projectBudget,
+      projectTimeline: dto.projectTimeline,
+      currentTools: dto.currentTools ?? [],
+      clientSubmittedAt: dto.clientSubmittedAt ? new Date(dto.clientSubmittedAt) : null,
+      city: dto.city,
+      message: dto.message,
+      consent: dto.consent ?? false,
+      customFields: dto.customFields ?? {},
+      leadType,
+      source: dto.source ?? LeadSource.WEBSITE,
+      status: LeadStatus.NEW,
+      campaignId: toObjectId(dto.campaignId) ?? null,
+      formId: form?._id ?? null,
+      offerId: toObjectId(dto.offerId) ?? null,
+      magnetId: toObjectId(dto.magnetId) ?? null,
+      popupId: toObjectId(dto.popupId) ?? null,
+      landingPage: dto.landingPage,
+      referrer: dto.referrer,
+      utm: dto.utm ?? {},
+      ip: client.ip?.slice(0, 80),
+      userAgent: client.userAgent?.slice(0, 1000),
+      browser: client.browser?.slice(0, 120),
+      device: client.device,
+      location: client.location ?? null,
+      eventsTriggered: [],
+      score: null,
+      scoreBreakdown: null,
+      priority: LeadPriority.MEDIUM,
+      activityLog: [
+        {
+          type: LeadActivityType.CREATED,
+          message: form
+            ? 'Lead created from website submission'
+            : 'Lead created from website submission (no published form matched)',
+          createdAt: new Date(),
+        },
+      ],
+    };
+    try {
+      if (mongoose.connection.readyState !== 1) throw new Error('MongoDB is not connected');
+      lead = await Lead.create({ ...record, _id: leadId });
+    } catch (error) {
+      if (submissionId && isDuplicateKeyError(error)) {
+        const existing = await Lead.findOne({ submissionId }).setOptions({ includeDeleted: true });
+        if (existing) return this.repeatedSubmitResult(existing, form?.slug ?? dto.formSlug);
+      }
+      loggers.api.error('Lead save to MongoDB failed; keeping it in a file', {
+        leadId: leadId.toString(),
+        error: error instanceof Error ? error.message : String(error),
+      });
+      try {
+        await spoolLead({ ...record, _id: leadId.toString() });
+      } catch (spoolError) {
+        loggers.api.error('Lead could not be saved anywhere on the server', {
+          leadId: leadId.toString(),
+          error: spoolError instanceof Error ? spoolError.message : String(spoolError),
+        });
+        throw new AppError('We could not save your enquiry. Please try again shortly.', 503);
+      }
+    }
 
     // 2–5) Sheets → notify email → confirmation email → Telegram (+ optional webhooks).
     //      Runs in the background so the visitor gets an instant response; every step is
     //      independent and failures are only logged.
     const payload = {
-      leadId,
+      leadId: leadId.toString(),
       savedToDatabase: Boolean(lead),
       formId: form?.id,
       formSlug: form?.slug ?? dto.formSlug,
@@ -410,6 +441,7 @@ export class LeadService {
       whatsapp: dto.whatsapp,
       businessName: dto.businessName,
       industry: dto.industry,
+      businessType: dto.businessType,
       serviceInterested: dto.serviceInterested,
       monthlyBudget: dto.monthlyBudget,
       projectBudget: dto.projectBudget,
@@ -439,13 +471,14 @@ export class LeadService {
       })
       .catch((error) => {
         loggers.api.error('Lead event dispatch failed', {
-          leadId,
+          leadId: leadId.toString(),
           error: error instanceof Error ? error.message : String(error),
         });
       });
 
     let successMessage: SubmitLeadResult['successMessage'] = null;
-    if (form?.successMessageId) {
+    // Only when the lead is in the database: a failed lookup here must not turn into an error.
+    if (lead && form?.successMessageId) {
       const msg = await SuccessMessage.findOne({
         _id: form.successMessageId,
         status: EntityStatus.PUBLISHED,
@@ -479,17 +512,38 @@ export class LeadService {
     }
 
     return {
-      leadId,
+      leadId: leadId.toString(),
       successMessage,
       redirect,
       eventsTriggered: [],
       analytics: {
         event: 'lead_submit',
-        leadId,
+        leadId: leadId.toString(),
         formSlug: form?.slug ?? dto.formSlug,
         industry: dto.industry,
         serviceInterested: dto.serviceInterested,
         source: dto.source ?? LeadSource.WEBSITE,
+      },
+    };
+  }
+
+  /** Same answer as the first time, without a second lead or a second alert. */
+  private repeatedSubmitResult(lead: ILead, formSlug?: string): SubmitLeadResult {
+    return {
+      leadId: lead.id,
+      successMessage: {
+        headline: 'Thank you — we received your inquiry',
+        body: "No spam. We'll only contact you about your inquiry. We reply within one business day.",
+      },
+      redirect: null,
+      eventsTriggered: lead.eventsTriggered ?? [],
+      analytics: {
+        event: 'lead_submit',
+        leadId: lead.id,
+        formSlug,
+        industry: lead.industry,
+        serviceInterested: lead.serviceInterested,
+        source: lead.source,
       },
     };
   }

@@ -31,5 +31,8 @@ Thumbs.db
 # Uploads (local dev)
 uploads/
 
+# Leads waiting for the database (personal data)
+data/
+
 # Docker
 .docker/

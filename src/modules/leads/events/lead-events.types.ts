@@ -13,6 +13,8 @@ export type LeadSubmittedPayload = {
   whatsapp?: string;
   businessName?: string;
   industry?: string;
+  /** What the company does, in the visitor's words. */
+  businessType?: string;
   serviceInterested?: string;
   monthlyBudget?: string;
   projectBudget?: string;

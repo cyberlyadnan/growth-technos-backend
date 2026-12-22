@@ -103,6 +103,8 @@ export const corsMiddleware = cors({
 });
 
 export const rateLimiter = rateLimit({
+  // Lead forms have their own limit below; page and analytics calls must not use it up.
+  skip: (req) => req.method === 'POST' && req.path.endsWith('/leads/submit'),
   windowMs: env.RATE_LIMIT_WINDOW_MS,
   max: env.RATE_LIMIT_MAX_REQUESTS,
   standardHeaders: true,
@@ -146,10 +148,13 @@ export const commentRateLimiter = rateLimit({
   },
 });
 
-/** Public lead form: per-IP limit so the form cannot be used to spam the inbox/Sheet. */
+/**
+ * Public lead form: per-IP limit so the form cannot be used to spam the inbox/Sheet.
+ * Mobile networks put many people behind one IP, so a low limit would block real ad leads.
+ */
 export const leadSubmitRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: Number(process.env.LEAD_SUBMIT_RATE_LIMIT ?? 5),
+  max: Number(process.env.LEAD_SUBMIT_RATE_LIMIT ?? 60),
   standardHeaders: true,
   legacyHeaders: false,
   message: {

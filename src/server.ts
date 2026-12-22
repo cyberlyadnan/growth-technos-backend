@@ -14,6 +14,9 @@ async function bootstrap(): Promise<void> {
   );
   startRenewalReminderScheduler();
 
+  const { startLeadSpoolReplay } = await import('@modules/leads/service/lead-spool');
+  startLeadSpoolReplay();
+
   const blogScheduler = setInterval(() => {
     import('@modules/blogs/service/blog.service')
       .then(({ blogService }) => blogService.publishScheduledBlogs())

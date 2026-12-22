@@ -29,7 +29,9 @@ export function leadRows(payload: LeadSubmittedPayload): Array<[string, string]>
     ['UTM', utmText],
     ['Submitted at', payload.clientSubmittedAt ?? payload.occurredAt],
     ['Lead ID', payload.leadId],
-    ['Saved to database', payload.savedToDatabase === false ? 'NO (check server logs)' : 'yes'],
+    ['Saved to database', payload.savedToDatabase === false ? 'Not yet: kept on the server, added automatically' : 'yes'],
+    // Last on purpose: the Google Sheet has these as columns, so new ones go at the end.
+    ['What the company does', payload.businessType ?? ''],
   ];
 }
 
