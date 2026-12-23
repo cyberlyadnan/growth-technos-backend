@@ -903,19 +903,28 @@ export class BlogService {
 
     if (scheduledBlogs.length === 0) return 0;
 
+    let published = 0;
     for (const blog of scheduledBlogs) {
-      blog.publicationStatus = BlogPublicationStatus.PUBLISHED;
-      if (!blog.publishedAt) {
-        blog.publishedAt = blog.scheduledPublishAt || now;
+      // One post that cannot be saved must not hold back the others.
+      try {
+        blog.publicationStatus = BlogPublicationStatus.PUBLISHED;
+        if (!blog.publishedAt) {
+          blog.publishedAt = blog.scheduledPublishAt || now;
+        }
+        await blog.save();
+        published += 1;
+        revalidateBlogContent(blog.slug);
+      } catch (error) {
+        loggers.admin.error(`[BlogScheduler] Could not publish "${blog.slug}"`, {
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
-      await blog.save();
-      revalidateBlogContent(blog.slug);
     }
 
     loggers.admin.info(
-      `[BlogScheduler] Auto-published ${scheduledBlogs.length} scheduled blogs at ${now.toISOString()}`,
+      `[BlogScheduler] Auto-published ${published} of ${scheduledBlogs.length} scheduled blogs at ${now.toISOString()}`,
     );
-    return scheduledBlogs.length;
+    return published;
   }
 }
 

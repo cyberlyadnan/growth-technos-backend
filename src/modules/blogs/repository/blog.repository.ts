@@ -302,7 +302,8 @@ export class BlogRepository {
   }
 
   async incrementViewCount(id: string): Promise<void> {
-    await Blog.findByIdAndUpdate(id, { $inc: { viewCount: 1 } }).exec();
+    // A view is not an edit: updatedAt feeds the sitemap and the article's "modified" date.
+    await Blog.updateOne({ _id: id }, { $inc: { viewCount: 1 } }, { timestamps: false }).exec();
   }
 }
 
